@@ -5,6 +5,7 @@ const (
 	testExpectedErrorGotNil = "expected error, got nil"
 
 	testBucket = "bucket"
+	testRegion = "us-east-1"
 
 	testPrefixDev = "lambdas/dev/"
 

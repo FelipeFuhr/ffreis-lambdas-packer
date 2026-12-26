@@ -217,41 +217,70 @@ func PutArtifact(ctx context.Context, client s3PutDeleteClient, bucket string, a
 	}
 }
 
+// putZippedRaw zips rawPath to a temporary file and uploads that file.
+//
+// The zip is buffered to disk rather than streamed through an io.Pipe on
+// purpose. S3 PutObject requires a Content-Length; aws-sdk-go-v2 derives it by
+// seeking the request body, so a non-seekable body (such as an *io.PipeReader)
+// yields an unknown length and S3 answers 411 MissingContentLength. Handing the
+// SDK an *os.File makes this branch structurally identical to the ZipPath
+// branch above, which has always worked for exactly that reason.
 func putZippedRaw(ctx context.Context, client s3PutDeleteClient, bucket, key, rawPath string) error {
-	rawFile, err := os.Open(rawPath) //nolint:gosec // rawPath is a trusted artifact path from the configured artifact directory
+	zipFile, err := zipRawToTempFile(rawPath)
 	if err != nil {
 		return err
 	}
-	defer rawFile.Close() //nolint:errcheck // read-only file; close errors are not actionable
-
-	pr, pw := io.Pipe()
-	zw := zip.NewWriter(pw)
-
-	go func() {
-		entryName := filepath.Base(rawPath)
-		w, err := zw.Create(entryName)
-		if err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if _, err := io.Copy(w, rawFile); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if err := zw.Close(); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		_ = pw.Close() //nolint:errcheck // close after successful transfer; error is unactionable
+	defer func() {
+		_ = zipFile.Close()           //nolint:errcheck // temp file is being discarded; close errors are not actionable
+		_ = os.Remove(zipFile.Name()) //nolint:errcheck // best-effort cleanup of our own temp file
 	}()
 
 	_, err = client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:      aws.String(bucket),
 		Key:         aws.String(key),
-		Body:        pr,
+		Body:        zipFile,
 		ContentType: aws.String(contentTypeZip),
 	})
 	return err
+}
+
+// zipRawToTempFile zips rawPath into a new temporary file in the OS temp dir
+// and returns it rewound to the start, ready to be used as a request body. The
+// caller owns closing and removing the returned file.
+func zipRawToTempFile(rawPath string) (_ *os.File, err error) {
+	rawFile, err := os.Open(rawPath) //nolint:gosec // rawPath is a trusted artifact path from the configured artifact directory
+	if err != nil {
+		return nil, err
+	}
+	defer rawFile.Close() //nolint:errcheck // read-only file; close errors are not actionable
+
+	tmp, err := os.CreateTemp("", tempZipPattern)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		_ = tmp.Close()           //nolint:errcheck // unwinding a failed zip; close errors are not actionable
+		_ = os.Remove(tmp.Name()) //nolint:errcheck // best-effort cleanup of our own temp file
+	}()
+
+	zw := zip.NewWriter(tmp)
+	w, err := zw.Create(filepath.Base(rawPath))
+	if err != nil {
+		return nil, err
+	}
+	if _, err = io.Copy(w, rawFile); err != nil {
+		return nil, err
+	}
+	if err = zw.Close(); err != nil {
+		return nil, err
+	}
+	if _, err = tmp.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return tmp, nil
 }
 
 func DeleteKeys(ctx context.Context, client s3PutDeleteClient, bucket string, keys []string) error {
