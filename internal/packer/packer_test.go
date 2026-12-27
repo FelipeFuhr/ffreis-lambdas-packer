@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
@@ -250,9 +253,35 @@ func TestBatchKeys_SplitsBySize(t *testing.T) {
 	}
 }
 
+// bodyShape records the properties aws-sdk-go-v2 needs from a PutObject body in
+// order to send a Content-Length: it seeks the body to learn its size, so a
+// non-seekable body produces no Content-Length and S3 answers 411.
+type bodyShape struct {
+	seekable bool
+	length   int64
+}
+
+// observeBodyShape inspects r the way the SDK's content-length middleware does,
+// then rewinds it so the caller can still read the payload.
+func observeBodyShape(r io.Reader) bodyShape {
+	s, ok := r.(io.Seeker)
+	if !ok {
+		return bodyShape{seekable: false, length: -1}
+	}
+	end, err := s.Seek(0, io.SeekEnd)
+	if err != nil {
+		return bodyShape{seekable: true, length: -1}
+	}
+	if _, err := s.Seek(0, io.SeekStart); err != nil {
+		return bodyShape{seekable: true, length: -1}
+	}
+	return bodyShape{seekable: true, length: end}
+}
+
 type fakeS3 struct {
 	putCalls    []s3.PutObjectInput
 	putBodies   [][]byte
+	putShapes   []bodyShape
 	deleteCalls [][]string
 
 	listCalls []*s3.ListObjectsV2Input
@@ -262,9 +291,11 @@ func (f *fakeS3) PutObject(_ context.Context, params *s3.PutObjectInput, _ ...fu
 	if params == nil {
 		return nil, nil
 	}
+	shape := observeBodyShape(params.Body)
 	body, _ := ioReadAll(params.Body)
 	f.putCalls = append(f.putCalls, *params)
 	f.putBodies = append(f.putBodies, body)
+	f.putShapes = append(f.putShapes, shape)
 	return &s3.PutObjectOutput{}, nil
 }
 
@@ -434,5 +465,148 @@ func TestDeleteKeysSurfacesDeleteErrors(t *testing.T) {
 	err := DeleteKeys(context.Background(), s3c, testBucket, []string{testKeyBadZip})
 	if err == nil {
 		t.Fatal(testExpectedErrorGotNil)
+	}
+}
+
+// --- Regression guards for 411 MissingContentLength on the RawPath branch ---
+//
+// The RawPath branch used to stream its zip through an io.Pipe. *io.PipeReader
+// is not seekable, so aws-sdk-go-v2 could not determine a request length and S3
+// rejected every such upload with 411 MissingContentLength. The old tests only
+// checked the zip payload round-tripped through the fake, which a pipe does
+// perfectly well — so the branch looked healthy while being broken in
+// production. These tests assert the property S3 actually cares about.
+
+func TestPutArtifactRawBodyIsSeekableWithKnownLength(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	rawPath := filepath.Join(dir, artifactBootstrap)
+	mustWriteFile(t, rawPath, []byte("hello"))
+
+	s3c := &fakeS3{}
+	a := LocalArtifact{RawPath: rawPath, Key: testKeyFnZip}
+	if err := PutArtifact(context.Background(), s3c, testBucket, a); err != nil {
+		t.Fatalf(testUnexpectedErrorFmt, err)
+	}
+
+	if len(s3c.putShapes) != 1 {
+		t.Fatalf("got %d put calls, want 1", len(s3c.putShapes))
+	}
+	if !s3c.putShapes[0].seekable {
+		t.Fatal("RawPath body is not seekable: the SDK cannot compute Content-Length and S3 will answer 411 MissingContentLength")
+	}
+	if s3c.putShapes[0].length <= 0 {
+		t.Fatalf("RawPath body length = %d, want > 0", s3c.putShapes[0].length)
+	}
+}
+
+func TestPutArtifactZipBodyIsSeekableWithKnownLength(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, artifactBootstrapZip)
+	mustWriteFile(t, zipPath, []byte("zip-bytes"))
+
+	s3c := &fakeS3{}
+	a := LocalArtifact{ZipPath: zipPath, Key: testKeyFnZip}
+	if err := PutArtifact(context.Background(), s3c, testBucket, a); err != nil {
+		t.Fatalf(testUnexpectedErrorFmt, err)
+	}
+
+	if !s3c.putShapes[0].seekable || s3c.putShapes[0].length != int64(len("zip-bytes")) {
+		t.Fatalf("unexpected ZipPath body shape: %+v", s3c.putShapes[0])
+	}
+}
+
+// recordingHTTPClient captures the HTTP request the SDK actually builds.
+type recordingHTTPClient struct{ req *http.Request }
+
+func (c *recordingHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	c.req = req
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{},
+		Body:       io.NopCloser(bytes.NewReader(nil)),
+		Request:    req,
+	}, nil
+}
+
+type staticTestCreds struct{}
+
+func (staticTestCreds) Retrieve(_ context.Context) (aws.Credentials, error) {
+	return aws.Credentials{AccessKeyID: "AKIATEST", SecretAccessKey: "secret", Source: "test"}, nil
+}
+
+// TestPutArtifactRawSetsHTTPContentLength drives a real *s3.Client (only its
+// HTTP transport is stubbed) so the assertion is on the wire format, not on a
+// hand-rolled fake. Before the fix this recorded ContentLength == -1, which is
+// precisely what S3 answers 411 to.
+func TestPutArtifactRawSetsHTTPContentLength(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	rawPath := filepath.Join(dir, artifactBootstrap)
+	mustWriteFile(t, rawPath, bytes.Repeat([]byte("payload"), 1024))
+
+	rec := &recordingHTTPClient{}
+	client := s3.New(s3.Options{
+		Region:      testRegion,
+		Credentials: staticTestCreds{},
+		HTTPClient:  rec,
+	})
+
+	a := LocalArtifact{RawPath: rawPath, Key: testKeyFnZip}
+	if err := PutArtifact(context.Background(), client, testBucket, a); err != nil {
+		t.Fatalf(testUnexpectedErrorFmt, err)
+	}
+
+	if rec.req == nil {
+		t.Fatal("no HTTP request was sent")
+	}
+	if rec.req.ContentLength <= 0 {
+		t.Fatalf("HTTP request ContentLength = %d, want > 0 (S3 PutObject answers 411 MissingContentLength without it)", rec.req.ContentLength)
+	}
+}
+
+// TestPutArtifactRawCleansUpTempZip pins both that the staged zip lands in the
+// OS temp dir (honouring TMPDIR) and that it is removed afterwards.
+func TestPutArtifactRawCleansUpTempZip(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	dir := t.TempDir()
+	rawPath := filepath.Join(dir, artifactBootstrap)
+	mustWriteFile(t, rawPath, []byte("hello"))
+
+	s3c := &fakeS3{}
+	a := LocalArtifact{RawPath: rawPath, Key: testKeyFnZip}
+	if err := PutArtifact(context.Background(), s3c, testBucket, a); err != nil {
+		t.Fatalf(testUnexpectedErrorFmt, err)
+	}
+
+	left, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf(testUnexpectedErrorFmt, err)
+	}
+	if len(left) != 0 {
+		var names []string
+		for _, e := range left {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("temp zip leaked into TMPDIR: %v", names)
+	}
+}
+
+func TestPutArtifactRawMissingFileErrors(t *testing.T) {
+	t.Parallel()
+
+	s3c := &fakeS3{}
+	a := LocalArtifact{RawPath: filepath.Join(t.TempDir(), "does-not-exist"), Key: testKeyFnZip}
+	if err := PutArtifact(context.Background(), s3c, testBucket, a); err == nil {
+		t.Fatal(testExpectedErrorGotNil)
+	}
+	if len(s3c.putCalls) != 0 {
+		t.Fatalf("got %d put calls, want 0", len(s3c.putCalls))
 	}
 }

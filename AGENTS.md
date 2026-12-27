@@ -11,7 +11,17 @@ the prefix).
   additive-only behavior (rare).
 
 - **Artifacts are zipped on-the-fly** — input is compiled binaries (e.g.,
-  `*/bootstrap` from cargo lambda); this tool streams them to S3 as `.zip`.
+  `*/bootstrap` from cargo lambda); this tool zips them and uploads as `.zip`.
+
+- **The raw-binary branch stages its zip in a temp file, deliberately — do not
+  "optimise" it back into an `io.Pipe`.** S3 `PutObject` requires a
+  `Content-Length`, and aws-sdk-go-v2 derives it by *seeking the request body*.
+  A non-seekable body (`*io.PipeReader`) therefore sends no length and S3 answers
+  **411 MissingContentLength**. Setting `ContentLength` on `PutObjectInput` does
+  **not** rescue a non-seekable body — the middleware overrides it from the
+  stream. Seekability is the operative property; `putZippedRaw` buffers to
+  `os.CreateTemp` (OS temp dir, honours `TMPDIR`) and removes it on the way out.
+  Guarded by `TestPutArtifactRawSetsHTTPContentLength`.
 
 - **Idempotent.** Safe to re-run. Unchanged artifacts are skipped (content hash check).
 
